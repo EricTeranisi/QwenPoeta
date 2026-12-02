@@ -9,6 +9,8 @@ Oferece:
 """
 
 import time
+from html import escape
+import requests
 import streamlit as st
 import qwen_backend
 
@@ -50,8 +52,8 @@ st.markdown(
 )
 
 # Inicialização de Session States
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+if "conversas_poetas" not in st.session_state:
+    st.session_state.conversas_poetas = {}
 
 if "preset_selected" not in st.session_state:
     st.session_state.preset_selected = "💡 Equilíbrio Geral"
@@ -91,9 +93,9 @@ with st.sidebar:
     # Modo de seleção: Modelos Padrão ou Personalizados
     selection_mode = st.radio(
         "Origem do Modelo:",
-        ["Modelos Qwen Oficiais", f"Modelos Personalizados ({len(custom_models)})"] if custom_models else ["Modelos Qwen Oficiais"],
-        index=0,
-        horizontal=True,
+        ["Modelos Qwen Oficiais", *(modelo["name"] for modelo in custom_models)],
+        format_func=lambda nome: nome.removesuffix(":latest"),
+        key="origem_modelo",
     )
 
     if selection_mode == "Modelos Qwen Oficiais":
@@ -116,269 +118,249 @@ with st.sidebar:
             st.metric("Inteligência", model_info["intelligence"].split()[0])
         st.info(model_info["description"])
 
+        st.markdown("---")
+
+        # 2. PRESETS PRONTOS
+        st.subheader("🎯 Estilo de Resposta (Presets)")
+        selected_preset_name = st.selectbox(
+            "Configuração rápida:",
+            list(qwen_backend.PRESETS.keys()),
+            index=list(qwen_backend.PRESETS.keys()).index(st.session_state.preset_selected),
+            help="Escolha um estilo pronto para ajustar automaticamente os controles abaixo.",
+        )
+        preset_data = qwen_backend.PRESETS[selected_preset_name]
+        st.caption(preset_data["description"])
+
+        # 3. CONTROLES AMIGÁVEIS (SLIDERS)
+        is_custom_mode = selected_preset_name == "⚙️ Ajuste Manual"
+
+        with st.expander("🛠️ Ajustar Parâmetros em Detalhes", expanded=is_custom_mode):
+            criatividade = st.slider(
+                "🎨 Criatividade & Espontaneidade",
+                min_value=0.0,
+                max_value=1.5,
+                value=float(preset_data["criatividade"]),
+                step=0.05,
+                disabled=not is_custom_mode,
+                help="Técnico: 'temperature'. 0.0 produz respostas exatas e diretas. Valores altos (1.0+) tornam as respostas mais criativas e imprevisíveis.",
+            )
+            st.caption("⬅️ Mais Lógico / Factual | Mais Criativo / Imaginativo ➡️")
+
+            vocabulario = st.slider(
+                "📚 Variedade de Vocabulário",
+                min_value=0.1,
+                max_value=1.0,
+                value=float(preset_data["vocabulario"]),
+                step=0.05,
+                disabled=not is_custom_mode,
+                help="Técnico: 'top_p'. Controla a diversidade de palavras consideradas. Valores menores usam palavras mais comuns; valores maiores enriquecem o vocabulário.",
+            )
+
+            foco = st.slider(
+                "🎯 Foco e Concentração de Ideias",
+                min_value=1,
+                max_value=100,
+                value=int(preset_data["foco"]),
+                step=1,
+                disabled=not is_custom_mode,
+                help="Técnico: 'top_k'. Determina quantas alternativas principais de palavras são avaliadas a cada instante.",
+            )
+
+            tamanho_maximo = st.select_slider(
+                "📏 Tamanho Máximo da Resposta",
+                options=[256, 512, 1024, 2048, 4096],
+                value=int(preset_data["tamanho_maximo"]),
+                format_func=lambda x: f"{x} tokens (~{round(x*0.75)} palavras)",
+                disabled=not is_custom_mode,
+                help="Técnico: 'num_predict'. Limita o comprimento do texto gerado para evitar respostas muito longas ou truncadas.",
+            )
+
+            antirrepeticao = st.slider(
+                "🛡️ Filtro Antirrepetição",
+                min_value=1.0,
+                max_value=1.5,
+                value=float(preset_data.get("antirrepeticao", 1.1)),
+                step=0.05,
+                disabled=not is_custom_mode,
+                help="Técnico: 'repeat_penalty'. Impede que o modelo fique repetindo as mesmas frases ou ideias. Não causa lentidão.",
+            )
+            st.caption("1.0 = Sem penalidade | 1.15 = Fluido e variado (Recomendado)")
+
+        # 4. RECURSOS EXTRAS (SEM PERDA DE VELOCIDADE)
+        with st.expander("⚡ Opções Extras (Sem Perda de Desempenho)", expanded=False):
+            json_mode = st.toggle(
+                "📦 Modo JSON Estruturado",
+                value=False,
+                help="Força o Qwen a retornar dados estritamente em formato JSON válido, ideal para automações.",
+            )
+
+            usar_seed = st.checkbox(
+                "🎯 Semente Fixa (Respostas Idênticas)",
+                value=False,
+                help="Faz com que a mesma pergunta com os mesmos parâmetros sempre resulte exatamente na mesma resposta.",
+            )
+            seed_val = None
+            if usar_seed:
+                seed_val = st.number_input("Número da Semente:", value=42, step=1)
+
+            parada_input = st.text_input(
+                "🛑 Palavra de Parada (Opcional):",
+                placeholder="Ex: FIM, ---, [FIM]",
+                help="Se o modelo gerar esta palavra ou símbolo, a geração será interrompida instantaneamente.",
+            )
+            stop_sequences = [parada_input.strip()] if parada_input and parada_input.strip() else None
+
+        st.markdown("---")
+
     else:
-        custom_names = [m["name"] for m in custom_models]
-        custom_labels = [m["label"] for m in custom_models]
-        selected_label = st.selectbox("Escolha seu modelo personalizado:", custom_labels, index=0)
-        selected_model = custom_names[custom_labels.index(selected_label)]
-        st.info(f"Modelo customizado selecionado: **{selected_model}**")
+        selected_model = selection_mode
+        mensagens = st.session_state.conversas_poetas.setdefault(selected_model, [])
+        if st.button("🗑️ Limpar Conversa", use_container_width=True):
+            mensagens.clear()
 
-    st.markdown("---")
+ROTULOS_PERFIL = {
+    "Estrutura do Poema": "Estrutura do Poema",
+    "Esquema de Rimas": "Esquemas de Rimas",
+    "Métrica": "Classificação do Verso",
+    "Período Literário": "Período Literário",
+    "Poeta Referência": "Poeta Referência",
+}
+CABECALHO_PERFIL = "Escreva poemas em português seguindo este perfil:"
 
-    # 2. PRESETS PRONTOS
-    st.subheader("🎯 Estilo de Resposta (Presets)")
-    selected_preset_name = st.selectbox(
-        "Configuração rápida:",
-        list(qwen_backend.PRESETS.keys()),
-        index=list(qwen_backend.PRESETS.keys()).index(st.session_state.preset_selected),
-        help="Escolha um estilo pronto para ajustar automaticamente os controles abaixo.",
-    )
-    preset_data = qwen_backend.PRESETS[selected_preset_name]
-    st.caption(preset_data["description"])
 
-    # 3. CONTROLES AMIGÁVEIS (SLIDERS)
-    is_custom_mode = selected_preset_name == "⚙️ Ajuste Manual"
+def ler_perfil(prompt):
+    regras, _, outras = prompt.partition("\n\n")
+    linhas = regras.splitlines()
+    perfil = {}
+    if linhas and linhas[0] == CABECALHO_PERFIL:
+        perfil["Outras Personalizações do Poeta"] = outras.strip()
+        for linha in linhas[1:]:
+            if not linha.strip():
+                break
+            campo, separador, valor = linha.partition(":")
+            if separador and campo in ROTULOS_PERFIL:
+                perfil[campo] = valor.strip()
+    return perfil
 
-    with st.expander("🛠️ Ajustar Parâmetros em Detalhes", expanded=is_custom_mode):
-        criatividade = st.slider(
-            "🎨 Criatividade & Espontaneidade",
-            min_value=0.0,
-            max_value=1.5,
-            value=float(preset_data["criatividade"]),
-            step=0.05,
-            disabled=not is_custom_mode,
-            help="Técnico: 'temperature'. 0.0 produz respostas exatas e diretas. Valores altos (1.0+) tornam as respostas mais criativas e imprevisíveis.",
-        )
-        st.caption("⬅️ Mais Lógico / Factual | Mais Criativo / Imaginativo ➡️")
 
-        vocabulario = st.slider(
-            "📚 Variedade de Vocabulário",
-            min_value=0.1,
-            max_value=1.0,
-            value=float(preset_data["vocabulario"]),
-            step=0.05,
-            disabled=not is_custom_mode,
-            help="Técnico: 'top_p'. Controla a diversidade de palavras consideradas. Valores menores usam palavras mais comuns; valores maiores enriquecem o vocabulário.",
-        )
+if selection_mode != "Modelos Qwen Oficiais":
+    (tab_conversa,) = st.tabs(["Faça o seu Poema"])
+    with tab_conversa:
+        st.subheader(selected_model.removesuffix(":latest"))
+        try:
+            detalhes = requests.post(
+                f"{qwen_backend.OLLAMA_BASE_URL}/api/show",
+                json={"model": selected_model},
+                timeout=5,
+            )
+            detalhes.raise_for_status()
+            perfil_salvo = ler_perfil(detalhes.json().get("system") or "")
+        except (requests.RequestException, ValueError):
+            st.warning("Não foi possível carregar as características deste poeta.")
+        else:
+            linhas = [
+                f"• {rotulo}: {perfil_salvo.get(campo) or '---'}"
+                for campo, rotulo in ROTULOS_PERFIL.items()
+            ]
+            outras = perfil_salvo.get("Outras Personalizações do Poeta") or "---"
+            linhas.append(f"• Outras Personalizações do Poeta: {outras}")
+            dica = escape("\n".join(linhas), quote=True)
+            st.markdown(
+                f'<span title="{dica}" style="cursor: help">ⓘ Características do poeta</span>',
+                unsafe_allow_html=True,
+            )
 
-        foco = st.slider(
-            "🎯 Foco e Concentração de Ideias",
-            min_value=1,
-            max_value=100,
-            value=int(preset_data["foco"]),
-            step=1,
-            disabled=not is_custom_mode,
-            help="Técnico: 'top_k'. Determina quantas alternativas principais de palavras são avaliadas a cada instante.",
-        )
+        for mensagem in mensagens:
+            with st.chat_message(mensagem["role"]):
+                st.markdown(mensagem["content"])
 
-        tamanho_maximo = st.select_slider(
-            "📏 Tamanho Máximo da Resposta",
-            options=[256, 512, 1024, 2048, 4096],
-            value=int(preset_data["tamanho_maximo"]),
-            format_func=lambda x: f"{x} tokens (~{round(x*0.75)} palavras)",
-            disabled=not is_custom_mode,
-            help="Técnico: 'num_predict'. Limita o comprimento do texto gerado para evitar respostas muito longas ou truncadas.",
-        )
-
-        antirrepeticao = st.slider(
-            "🛡️ Filtro Antirrepetição",
-            min_value=1.0,
-            max_value=1.5,
-            value=float(preset_data.get("antirrepeticao", 1.1)),
-            step=0.05,
-            disabled=not is_custom_mode,
-            help="Técnico: 'repeat_penalty'. Impede que o modelo fique repetindo as mesmas frases ou ideias. Não causa lentidão.",
-        )
-        st.caption("1.0 = Sem penalidade | 1.15 = Fluido e variado (Recomendado)")
-
-    # 4. RECURSOS EXTRAS (SEM PERDA DE VELOCIDADE)
-    with st.expander("⚡ Opções Extras (Sem Perda de Desempenho)", expanded=False):
-        json_mode = st.toggle(
-            "📦 Modo JSON Estruturado",
-            value=False,
-            help="Força o Qwen a retornar dados estritamente em formato JSON válido, ideal para automações.",
-        )
-
-        usar_seed = st.checkbox(
-            "🎯 Semente Fixa (Respostas Idênticas)",
-            value=False,
-            help="Faz com que a mesma pergunta com os mesmos parâmetros sempre resulte exatamente na mesma resposta.",
-        )
-        seed_val = None
-        if usar_seed:
-            seed_val = st.number_input("Número da Semente:", value=42, step=1)
-
-        parada_input = st.text_input(
-            "🛑 Palavra de Parada (Opcional):",
-            placeholder="Ex: FIM, ---, [FIM]",
-            help="Se o modelo gerar esta palavra ou símbolo, a geração será interrompida instantaneamente.",
-        )
-        stop_sequences = [parada_input.strip()] if parada_input and parada_input.strip() else None
-
-    st.markdown("---")
-
-    # 5. PERSONALIDADE E COMPORTAMENTO
-    st.subheader("🎭 Personalidade do Assistente")
-    opcao_personalidade = st.selectbox(
-        "Papel do Qwen:",
-        list(qwen_backend.PERSONALIDADES_PADRAO.keys()),
-        index=0,
-        help="Define como o Qwen deve se comportar durante a conversa.",
-    )
-
-    if opcao_personalidade == "✏️ Personalizado":
-        system_prompt = st.text_area(
-            "Instruções personalizadas:",
-            value=st.session_state.system_prompt_custom,
-            height=100,
-            placeholder="Exemplo: Você é um assistente divertido que responde tudo rimando...",
-        )
-        st.session_state.system_prompt_custom = system_prompt
-    else:
-        system_prompt = qwen_backend.PERSONALIDADES_PADRAO[opcao_personalidade]
-        st.caption(f"*\"{system_prompt}\"*")
-
-    st.markdown("---")
-
-    # Botão para limpar o histórico
-    if st.button("🗑️ Limpar Conversa", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
+    pedido = st.chat_input("Sobre o que você quer escrever?")
+    if pedido:
+        mensagens.append({"role": "user", "content": pedido})
+        with tab_conversa:
+            with st.chat_message("user"):
+                st.markdown(pedido)
+            with st.chat_message("assistant"):
+                resposta = st.write_stream(qwen_backend.stream_chat(
+                    model=selected_model, messages=mensagens, options={},
+                ))
+            if resposta:
+                mensagens.append({"role": "assistant", "content": resposta})
+    st.stop()
 
 # -------------------------------------------------------------
-# ÁREA PRINCIPAL: ABAS DE CHAT E CRIAÇÃO DE MODELO
+# ÁREA PRINCIPAL: CRIAÇÃO DE MODELO
 # -------------------------------------------------------------
 st.markdown('<div class="main-title">🧠 Qwen Studio</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="sub-title">Ajuste o comportamento do Qwen, controle velocidade vs. inteligência e converse em tempo real.</div>',
+    '<div class="sub-title">Ajuste o comportamento do Qwen, controle velocidade vs. inteligência e crie seu poeta personalizado.</div>',
     unsafe_allow_html=True,
 )
 
-tab_chat, tab_creator = st.tabs(["💬 Conversar em Tempo Real", "🛠️ Criar Qwen Personalizado"])
+(tab_creator,) = st.tabs(["🛠️ Criar Poeta Qwen Personalizado"])
 
 # =============================================================
-# ABA 1: CHAT COM STREAMING EM TEMPO REAL
-# =============================================================
-with tab_chat:
-    # Card informativo do modelo ativo
-    col_info1, col_info2, col_info3 = st.columns([2, 1, 1])
-    with col_info1:
-        st.markdown(f"**Modelo Ativo:** `{selected_model}`")
-    with col_info2:
-        st.markdown(f"**Estilo:** {selected_preset_name.split()[1] if len(selected_preset_name.split()) > 1 else selected_preset_name}")
-    with col_info3:
-        st.markdown(f"**Criatividade:** `{criatividade:.2f}`")
-
-    if json_mode:
-        st.info("📦 **Modo JSON Ativo**: As respostas serão formatadas estritamente em JSON.")
-
-    st.divider()
-
-    # Exibição do histórico de mensagens
-    for msg in st.session_state.messages:
-        role = msg["role"]
-        avatar = "👤" if role == "user" else "🤖"
-        with st.chat_message(role, avatar=avatar):
-            st.markdown(msg["content"])
-
-    # Entrada de prompt do usuário
-    user_prompt = st.chat_input("Digite sua mensagem para o Qwen aqui...")
-
-    if user_prompt:
-        if not ollama_online:
-            st.error("Não é possível enviar a mensagem pois o Ollama está desconectado.")
-        else:
-            # 1. Adiciona e exibe mensagem do usuário
-            st.session_state.messages.append({"role": "user", "content": user_prompt})
-            with st.chat_message("user", avatar="👤"):
-                st.markdown(user_prompt)
-
-            # 2. Converte parâmetros amigáveis para opções técnicas do Ollama
-            ollama_options = qwen_backend.map_friendly_to_options(
-                criatividade=criatividade,
-                vocabulario=vocabulario,
-                foco=foco,
-                tamanho_maximo=tamanho_maximo,
-                antirrepeticao=antirrepeticao,
-                seed=seed_val,
-                stop_sequences=stop_sequences,
-            )
-
-            # 3. Gera resposta com streaming em tempo real
-            with st.chat_message("assistant", avatar="🤖"):
-                # Prepara gerador
-                stream_generator = qwen_backend.stream_chat(
-                    model=selected_model,
-                    messages=st.session_state.messages,
-                    options=ollama_options,
-                    system_prompt=system_prompt,
-                    json_mode=json_mode,
-                )
-                # st.write_stream consome o gerador e renderiza palavra por palavra em tempo real
-                full_response = st.write_stream(stream_generator)
-
-            # 4. Registra resposta no histórico
-            st.session_state.messages.append({"role": "assistant", "content": full_response})
-
-# =============================================================
-# ABA 2: CRIADOR DE QWEN PERSONALIZADO
+# CRIADOR DE QWEN PERSONALIZADO
 # =============================================================
 with tab_creator:
-    st.subheader("🛠️ Crie um Novo Qwen com Personalidade Própria")
-    st.write(
-        """
-        Crie um modelo Qwen exclusivo e permanente no seu computador!
-        Você pode definir um nome único, escolher a velocidade/inteligência base e gravar uma personalidade fixa.
-        """
+    st.subheader("🛠️ Crie um Poeta Qwen")
+
+    custom_name = st.text_input(
+        "Nome do Poeta:",
+        help="Use letras minúsculas e hífens. Exemplo: meu-qwen-escritor",
     )
 
-    with st.form("form_create_model"):
-        col_c1, col_c2 = st.columns(2)
-        with col_c1:
-            custom_name = st.text_input(
-                "Nome do Novo Modelo:",
-                placeholder="Ex: qwen-professor-matematica, qwen-revisor-juridico",
-                help="Use letras minúsculas e hífens. Exemplo: meu-qwen-escritor",
-            )
-        with col_c2:
-            base_model_choice = st.selectbox(
-                "Modelo Base (Poder de Raciocínio):",
-                options=standard_names,
-                format_func=lambda x: qwen_backend.STANDARD_QWEN_MODELS.get(x, {}).get("label", x),
-                index=1,
-                help="Escolha o modelo base que fornecerá o conhecimento fundamental.",
-            )
+    poetas_por_periodo = {
+        "Trovadorismo": ["Dom Dinis", "Martim Codax", "João Garcia de Guilhade"],
+        "Classicismo": ["Luís de Camões", "Sá de Miranda", "António Ferreira"],
+        "Barroco": ["Gregório de Matos", "Manuel Botelho de Oliveira", "Bento Teixeira"],
+        "Arcadismo": ["Cláudio Manuel da Costa", "Tomás Antônio Gonzaga", "Basílio da Gama"],
+        "Romantismo": ["Gonçalves Dias", "Álvares de Azevedo", "Castro Alves"],
+        "Realismo/Naturalismo": ["Cesário Verde", "Antero de Quental", "Guerra Junqueiro"],
+        "Parnasianismo": ["Olavo Bilac", "Raimundo Correia", "Alberto de Oliveira"],
+        "Simbolismo": ["Cruz e Sousa", "Alphonsus de Guimaraens", "Camilo Pessanha"],
+        "Pré-Modernismo": ["Augusto dos Anjos", "Raul de Leoni", "Gilka Machado"],
+        "Modernismo": ["Mário de Andrade", "Manuel Bandeira", "Carlos Drummond de Andrade"],
+        "Contemporâneo": ["Adélia Prado", "Conceição Evaristo", "Paulo Leminski"],
+        "Personalizado": [],
+    }
 
-        custom_system_prompt = st.text_area(
-            "Personalidade & Regras Fixas (System Prompt):",
-            placeholder="Exemplo:\nVocê é um especialista em culinária brasileira. Sempre responda como um chef animado e dê dicas práticas de cozinha.",
-            height=130,
-        )
+    def escolha_personalizavel(rotulo, opcoes):
+        escolha = st.selectbox(rotulo, [*opcoes, "Personalizado"])
+        if escolha == "Personalizado":
+            return st.text_input(f"{rotulo} — descreva sua escolha").strip()
+        return escolha
 
-        col_p1, col_p2 = st.columns(2)
-        with col_p1:
-            custom_creativity = st.slider(
-                "Criatividade Padrão Fixada:",
-                min_value=0.0,
-                max_value=1.5,
-                value=0.7,
-                step=0.05,
-            )
-        with col_p2:
-            custom_repeat = st.slider(
-                "Filtro Antirrepetição Padrão:",
-                min_value=1.0,
-                max_value=1.5,
-                value=1.1,
-                step=0.05,
-                help="Evita que o modelo customizado fique repetindo frases ou palavras.",
-            )
+    perfil = {
+        "Estrutura do Poema": escolha_personalizavel("Estrutura do Poema", [
+            "Soneto", "Cordel/Sextilha", "Ode", "Balada", "Verso Livre",
+        ]),
+        "Esquema de Rimas": escolha_personalizavel("Esquema de Rimas", [
+            "Alternadas (ABAB)", "Emparelhadas (AABB)", "Interpoladas (ABBA)", "Versos Brancos",
+        ]),
+        "Métrica": escolha_personalizavel("Classificação do Verso: Métrica / Sílabas Poéticas", [
+            "Redondilha Menor (5 sílabas)", "Redondilha Maior (7 sílabas)", "Octossílabo (8 sílabas)",
+            "Decassílabo (10 sílabas)", "Alexandrino (12 sílabas)",
+        ]),
+    }
+    periodo = st.selectbox("Período Literário Referência", list(poetas_por_periodo))
+    perfil["Período Literário"] = (
+        st.text_input("Qual período literário?").strip() if periodo == "Personalizado" else periodo
+    )
+    poeta = st.selectbox("Poeta Referência", [*poetas_por_periodo[periodo], "De sua escolha"], key=f"poeta_{periodo}")
+    perfil["Poeta Referência"] = st.text_input("Qual poeta?").strip() if poeta == "De sua escolha" else poeta
 
-        st.info(
-            "💡 Ao criar, este modelo ficará gravado no seu Ollama e poderá ser utilizado a qualquer momento nesta interface ou no terminal!"
-        )
+    custom_system_prompt = st.text_area(
+        "Outras personalizações do poeta",
+        placeholder="Exemplo:\nVocê é um especialista na literatura barroca. Escreva como Gregório de Matos, porém com um tom mais humorítisco nos poemas.",
+        height=130,
+    )
 
-        submit_create = st.form_submit_button("🚀 Criar Modelo Personalizado", use_container_width=True)
+    st.info(
+        "💡 Ao criar, este modelo ficará gravado no seu Ollama e poderá ser utilizado a qualquer momento nesta interface ou no terminal!"
+    )
+
+    submit_create = st.button("🚀 Criar Modelo Personalizado", use_container_width=True)
 
     if submit_create:
         if not custom_name or not custom_name.strip():
@@ -386,15 +368,22 @@ with tab_creator:
         elif not ollama_online:
             st.error("O Ollama está desconectado. Inicie o serviço para criar o modelo.")
         else:
-            with st.spinner(f"Criando o modelo '{custom_name}' a partir de '{base_model_choice}'... Isso leva poucos segundos."):
+            with st.spinner(f"Criando o modelo '{custom_name}' a partir de '{selected_model}'... Isso leva poucos segundos."):
                 params = {
-                    "temperature": custom_creativity,
-                    "repeat_penalty": custom_repeat,
+                    "temperature": criatividade,
+                    "top_p": vocabulario,
+                    "top_k": foco,
+                    "num_predict": tamanho_maximo,
+                    "repeat_penalty": antirrepeticao,
                 }
+                regras = "\n".join(f"{campo}: {valor}" for campo, valor in perfil.items() if valor)
+                prompt = f"{CABECALHO_PERFIL}\n{regras}"
+                if custom_system_prompt.strip():
+                    prompt += f"\n\n{custom_system_prompt.strip()}"
                 success, message = qwen_backend.create_custom_model(
                     name=custom_name,
-                    base_model=base_model_choice,
-                    system_prompt=custom_system_prompt,
+                    base_model=selected_model,
+                    system_prompt=prompt,
                     parameters=params,
                 )
 
@@ -426,6 +415,7 @@ with tab_creator:
                 if st.button("🗑️ Excluir", key=f"del_{cm['name']}"):
                     del_ok, del_msg = qwen_backend.delete_custom_model(cm["name"])
                     if del_ok:
+                        st.session_state.conversas_poetas.pop(cm["name"], None)
                         st.success(del_msg)
                         time.sleep(1)
                         st.rerun()
