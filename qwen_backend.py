@@ -14,6 +14,31 @@ import requests
 
 OLLAMA_BASE_URL = "http://localhost:11434"
 
+MELHORIAS_POEMA = {
+    "Melhorar rimas": "Aprimore a naturalidade e a sonoridade das rimas, respeitando o esquema do poeta. Se o perfil pedir versos sem rima, melhore a musicalidade sem impor rimas.",
+    "Simplificar linguagem": "Use palavras mais acessíveis e construções mais claras, preservando o sentido do poema.",
+    "Mais emoção": "Intensifique a expressão dos sentimentos com imagens poéticas concretas, evitando exageros e clichês.",
+    "Menos repetição": "Reduza repetições desnecessárias de palavras e ideias, preservando refrões e repetições intencionais da estrutura.",
+    "Final mais otimista": "Torne o desfecho mais esperançoso, mantendo coerência com o restante do poema.",
+}
+
+
+def montar_prompt_melhoria(melhoria: str, poema: str) -> str:
+    """Constrói a revisão; o histórico enviado junto preserva pedido e ajustes anteriores."""
+    if melhoria not in MELHORIAS_POEMA:
+        raise ValueError("Melhoria desconhecida.")
+    if not poema.strip():
+        raise ValueError("Gere um poema antes de aplicar uma melhoria.")
+    return (
+        "Revise a última versão do poema abaixo seguindo este feedback do usuário:\n"
+        f"{MELHORIAS_POEMA[melhoria]}\n\n"
+        "Preserve o tema e os requisitos do pedido original, o perfil do poeta "
+        "(estrutura, métrica e estilo) e as melhorias anteriores desta conversa. "
+        "Altere apenas o necessário para atender ao feedback atual. "
+        "Retorne somente o poema completo revisado, sem explicações.\n\n"
+        f"Última versão do poema:\n{poema}"
+    )
+
 # Mapeamento dos modelos Qwen conhecidos para explicações de Velocidade vs Inteligência
 STANDARD_QWEN_MODELS = {
     "qwen2.5:0.5b": {
@@ -202,6 +227,7 @@ def stream_chat(
     options: Dict[str, Any],
     system_prompt: Optional[str] = None,
     json_mode: bool = False,
+    raise_errors: bool = False,
 ) -> Generator[str, None, None]:
     """
     Envia uma conversa para o Ollama via POST /api/chat com stream=True
@@ -229,16 +255,23 @@ def stream_chat(
             for line in resp.iter_lines():
                 if line:
                     chunk = json.loads(line.decode("utf-8"))
+                    if chunk.get("error"):
+                        raise RuntimeError(chunk["error"])
                     # Verifica se há mensagem no chunk
                     delta = chunk.get("message", {}).get("content", "")
                     if delta:
                         yield delta
                     # Se concluído
                     if chunk.get("done", False):
-                        break
+                        return
+            raise RuntimeError("A geração foi interrompida antes de concluir. Tente novamente.")
     except requests.exceptions.ConnectionError:
+        if raise_errors:
+            raise
         yield "\n\n❌ **Erro de conexão**: O Ollama não parece estar em execução na porta 11434. Verifique se o serviço está ativo."
     except Exception as e:
+        if raise_errors:
+            raise
         yield f"\n\n❌ **Erro na geração**: {str(e)}"
 
 
