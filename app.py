@@ -9,6 +9,7 @@ Oferece:
 """
 
 import time
+from uuid import uuid4
 from html import escape
 import requests
 import streamlit as st
@@ -272,20 +273,78 @@ if selection_mode != "Modelos Qwen Oficiais":
 
         for mensagem in mensagens:
             with st.chat_message(mensagem["role"]):
-                st.markdown(mensagem["content"])
+                st.markdown(mensagem.get("display", mensagem["content"]))
+                if mensagem["role"] == "assistant":
+                    identificador = mensagem.setdefault("id", uuid4().hex)
+                    avaliacao = mensagem.get("avaliacao", {})
+                    with st.expander("Avaliar este poema"):
+                        st.caption("1 = muito insatisfatório · 5 = muito satisfatório. "
+                                   "As notas ficam nesta sessão e são apagadas ao limpar a conversa.")
+                        criterios = {
+                            "criatividade": ("Criatividade", "Originalidade das ideias e imagens do poema."),
+                            "coerencia": ("Coerência", "Clareza e conexão entre as ideias do poema."),
+                            "adequacao_estilo": ("Adequação ao estilo solicitado", "Respeito à estrutura, às rimas e ao estilo pedidos."),
+                        }
+                        with st.form(f"avaliacao_{identificador}"):
+                            notas = {}
+                            for coluna, (criterio, (rotulo, ajuda)) in zip(st.columns(3), criterios.items()):
+                                nota_salva = avaliacao.get(criterio)
+                                notas[criterio] = coluna.selectbox(
+                                    rotulo, options=[1, 2, 3, 4, 5],
+                                    index=nota_salva - 1 if nota_salva is not None else None,
+                                    placeholder="Selecione uma nota", help=ajuda,
+                                    key=f"nota_{identificador}_{criterio}",
+                                )
+                            salvar = st.form_submit_button("Salvar avaliação")
+                        if salvar:
+                            if any(nota is None for nota in notas.values()):
+                                st.warning("Selecione uma nota para os três critérios.")
+                            else:
+                                mensagem["avaliacao"] = notas
+                                avaliacao = notas
+                                st.success("Avaliação salva!")
+                        if avaliacao:
+                            st.caption("Notas salvas: " + " · ".join(
+                                f"{criterios[criterio][0]}: {nota}/5"
+                                for criterio, nota in avaliacao.items()
+                            ))
+
+        melhoria = None
+        if mensagens and mensagens[-1]["role"] == "assistant":
+            st.caption("Melhore o último poema:")
+            colunas = st.columns(len(qwen_backend.MELHORIAS_POEMA))
+            for coluna, rotulo in zip(colunas, qwen_backend.MELHORIAS_POEMA):
+                if coluna.button(rotulo, key=f"melhoria_{selected_model}_{rotulo}",
+                                 disabled=not ollama_online, use_container_width=True):
+                    melhoria = rotulo
 
     pedido = st.chat_input("Sobre o que você quer escrever?")
-    if pedido:
-        mensagens.append({"role": "user", "content": pedido})
+    if pedido or melhoria:
+        if not ollama_online:
+            st.error("O Ollama está desconectado. Inicie o serviço para gerar o poema.")
+            st.stop()
+        conteudo = (qwen_backend.montar_prompt_melhoria(melhoria, mensagens[-1]["content"])
+                    if melhoria else pedido)
+        nova_mensagem = {"role": "user", "content": conteudo}
+        if melhoria:
+            nova_mensagem["display"] = f"✨ Melhoria solicitada: {melhoria}"
+        contexto = [{"role": m["role"], "content": m["content"]}
+                    for m in [*mensagens, nova_mensagem]]
         with tab_conversa:
             with st.chat_message("user"):
-                st.markdown(pedido)
+                st.markdown(nova_mensagem.get("display", conteudo))
             with st.chat_message("assistant"):
-                resposta = st.write_stream(qwen_backend.stream_chat(
-                    model=selected_model, messages=mensagens, options={},
-                ))
-            if resposta:
-                mensagens.append({"role": "assistant", "content": resposta})
+                try:
+                    resposta = st.write_stream(qwen_backend.stream_chat(
+                        model=selected_model, messages=contexto, options={}, raise_errors=True,
+                    ))
+                    if not isinstance(resposta, str) or not resposta.strip():
+                        raise ValueError("O modelo não retornou um poema. Tente novamente.")
+                except Exception as erro:
+                    st.error(f"Não foi possível concluir a geração: {erro}")
+                else:
+                    mensagens.extend([nova_mensagem, {"role": "assistant", "content": resposta}])
+                    st.rerun()
     st.stop()
 
 # -------------------------------------------------------------
