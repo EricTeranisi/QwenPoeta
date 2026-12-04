@@ -127,6 +127,11 @@ class FeedbackTest(unittest.TestCase):
         self.app.selectbox(key=f'nota_{identifier}_criatividade').set_value(3)
         save()
         self.assertEqual(self.history()[-1]['avaliacao']['criatividade'], 3)
+        self.app.button(key=f'aplicar_{identifier}').click().run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn('Adequação ao estilo solicitado: 2/5. Prioridade alta', self.calls[-1]['messages'][-1]['content'])
+        self.assertNotIn('avaliacao', self.history()[-1])
         self.improve('Mais emoção')
         self.assertNotIn('avaliacao', self.history()[-1])
         self.assertEqual(self.history()[1]['avaliacao']['criatividade'], 3)
@@ -160,6 +165,21 @@ class FeedbackTest(unittest.TestCase):
         next(b for b in self.app.button if b.label == '🗑️ Limpar Conversa').click().run()
         self.assertEqual(self.history(), [])
         self.assertFalse([b for b in self.app.button if b.label in backend.MELHORIAS_POEMA])
+
+
+class RevisionTest(unittest.TestCase):
+    def test_retry_copy_then_accept_changed_poem(self):
+        with patch.object(backend, 'stream_chat', side_effect=[iter(['O SOL!']), iter(['A lua nasce.'])]) as stream:
+            result = backend.revisar_poema('poeta', [{'role': 'user', 'content': 'Mais emoção'}], 'O sol.')
+            self.assertEqual(result, 'A lua nasce.')
+            self.assertEqual(stream.call_count, 2)
+            self.assertIn('repetiu', stream.call_args.kwargs['messages'][-1]['content'])
+
+    def test_repeated_copy_is_rejected(self):
+        with patch.object(backend, 'stream_chat', side_effect=lambda **kwargs: iter(['O sol.'])) as stream:
+            with self.assertRaisesRegex(ValueError, 'duas tentativas'):
+                backend.revisar_poema('poeta', [], 'O sol.')
+            self.assertEqual(stream.call_count, 2)
 
 
 if __name__ == '__main__':

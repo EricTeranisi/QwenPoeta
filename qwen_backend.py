@@ -9,6 +9,7 @@ Este módulo encapsula:
 """
 
 import json
+import re
 from typing import Any, Dict, Generator, List, Optional, Tuple
 import requests
 
@@ -34,10 +35,63 @@ def montar_prompt_melhoria(melhoria: str, poema: str) -> str:
         f"{MELHORIAS_POEMA[melhoria]}\n\n"
         "Preserve o tema e os requisitos do pedido original, o perfil do poeta "
         "(estrutura, métrica e estilo) e as melhorias anteriores desta conversa. "
-        "Altere apenas o necessário para atender ao feedback atual. "
+        "Reescreva os versos afetados com mudanças concretas de palavras, imagens ou construção. "
+        "Não copie o poema original nem faça apenas mudanças de pontuação. "
         "Retorne somente o poema completo revisado, sem explicações.\n\n"
         f"Última versão do poema:\n{poema}"
     )
+
+
+def montar_prompt_avaliacao(notas: Dict[str, int], poema: str) -> str:
+    criterios = {
+        "criatividade": ("Criatividade", "Substitua imagens genéricas e clichês por imagens originais e concretas."),
+        "coerencia": ("Coerência", "Reorganize os versos para conectar as ideias e eliminar contradições e mudanças bruscas de assunto."),
+        "adequacao_estilo": ("Adequação ao estilo solicitado", "Corrija estrutura, rimas, métrica e linguagem conforme o perfil do poeta e o pedido original."),
+    }
+    if set(notas) != set(criterios) or any(type(n) is not int or not 1 <= n <= 5 for n in notas.values()):
+        raise ValueError("Avalie os três critérios com notas inteiras de 1 a 5.")
+    if not poema.strip():
+        raise ValueError("Gere um poema antes de avaliar.")
+    instrucoes = []
+    for criterio in sorted(criterios, key=lambda c: notas[c]):
+        rotulo, acao = criterios[criterio]
+        nota = notas[criterio]
+        orientacao = ("Prioridade alta: " + acao if nota <= 2 else
+                      "Aprimore: " + acao if nota <= 4 else
+                      "Preserve a qualidade deste aspecto.")
+        instrucoes.append(f"{rotulo}: {nota}/5. {orientacao}")
+    return (
+        "Reescreva o poema usando a avaliação do usuário (1 = insatisfatório; 5 = satisfatório).\n"
+        + "\n".join(instrucoes)
+        + "\nPreserve o tema, os requisitos originais e os aspectos bem avaliados. "
+        "Produza mudanças concretas nos critérios de menor nota. Se todas as notas forem 5, "
+        "crie uma variação com novas imagens mantendo as qualidades aprovadas. "
+        "Não copie o original nem altere somente pontuação. Retorne apenas o poema completo revisado.\n\n"
+        f"Poema a revisar:\n{poema}"
+    )
+
+
+def revisar_poema(model: str, messages: List[Dict[str, str]], poema: str) -> str:
+    """Só aceita uma revisão diferente; repete uma vez se o modelo copiar o original."""
+    def normalizar(texto):
+        return re.findall(r"\w+", texto.casefold())
+
+    contexto = list(messages)
+    for tentativa in range(2):
+        resposta = "".join(stream_chat(
+            model=model, messages=contexto,
+            options={"temperature": 0.8, "repeat_penalty": 1.15}, raise_errors=True,
+        ))
+        if not resposta.strip():
+            raise ValueError("O modelo não retornou um poema. Tente novamente.")
+        if normalizar(resposta) != normalizar(poema):
+            return resposta
+        contexto = [*messages, {"role": "assistant", "content": resposta}, {
+            "role": "user", "content": "Você repetiu o poema sem aplicar o feedback. "
+            "Reescreva agora os versos relacionados ao ajuste solicitado acima, com palavras e imagens diferentes. "
+            "Mantenha o tema e o perfil do poeta. Entregue somente o poema revisado completo."
+        }]
+    raise ValueError("O modelo repetiu o poema nas duas tentativas. A revisão não foi salva; tente novamente.")
 
 # Mapeamento dos modelos Qwen conhecidos para explicações de Velocidade vs Inteligência
 STANDARD_QWEN_MODELS = {
