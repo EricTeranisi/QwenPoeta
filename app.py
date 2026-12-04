@@ -271,7 +271,8 @@ if selection_mode != "Modelos Qwen Oficiais":
                 unsafe_allow_html=True,
             )
 
-        for mensagem in mensagens:
+        revisao_avaliacao = None
+        for indice, mensagem in enumerate(mensagens):
             with st.chat_message(mensagem["role"]):
                 st.markdown(mensagem.get("display", mensagem["content"]))
                 if mensagem["role"] == "assistant":
@@ -308,6 +309,8 @@ if selection_mode != "Modelos Qwen Oficiais":
                                 f"{criterios[criterio][0]}: {nota}/5"
                                 for criterio, nota in avaliacao.items()
                             ))
+                            if st.button("Revisar com estas notas", key=f"aplicar_{identificador}", disabled=not ollama_online):
+                                revisao_avaliacao = (indice, mensagem)
 
         melhoria = None
         if mensagens and mensagens[-1]["role"] == "assistant":
@@ -319,25 +322,36 @@ if selection_mode != "Modelos Qwen Oficiais":
                     melhoria = rotulo
 
     pedido = st.chat_input("Sobre o que você quer escrever?")
-    if pedido or melhoria:
+    if pedido or melhoria or revisao_avaliacao:
         if not ollama_online:
             st.error("O Ollama está desconectado. Inicie o serviço para gerar o poema.")
             st.stop()
-        conteudo = (qwen_backend.montar_prompt_melhoria(melhoria, mensagens[-1]["content"])
+        alvo = revisao_avaliacao[1] if revisao_avaliacao else mensagens[-1] if melhoria else None
+        conteudo = (qwen_backend.montar_prompt_avaliacao(alvo["avaliacao"], alvo["content"])
+                    if revisao_avaliacao else
+                    qwen_backend.montar_prompt_melhoria(melhoria, alvo["content"])
                     if melhoria else pedido)
         nova_mensagem = {"role": "user", "content": conteudo}
         if melhoria:
             nova_mensagem["display"] = f"✨ Melhoria solicitada: {melhoria}"
+        if revisao_avaliacao:
+            nova_mensagem["display"] = "✨ Revisão solicitada com base nas notas do poema selecionado."
+        historico = mensagens[:revisao_avaliacao[0] + 1] if revisao_avaliacao else mensagens
         contexto = [{"role": m["role"], "content": m["content"]}
-                    for m in [*mensagens, nova_mensagem]]
+                    for m in [*historico, nova_mensagem]]
         with tab_conversa:
             with st.chat_message("user"):
                 st.markdown(nova_mensagem.get("display", conteudo))
             with st.chat_message("assistant"):
                 try:
-                    resposta = st.write_stream(qwen_backend.stream_chat(
-                        model=selected_model, messages=contexto, options={}, raise_errors=True,
-                    ))
+                    if alvo is not None:
+                        with st.spinner("Revisando o poema com seu feedback..."):
+                            resposta = qwen_backend.revisar_poema(selected_model, contexto, alvo["content"])
+                        st.markdown(resposta)
+                    else:
+                        resposta = st.write_stream(qwen_backend.stream_chat(
+                            model=selected_model, messages=contexto, options={}, raise_errors=True,
+                        ))
                     if not isinstance(resposta, str) or not resposta.strip():
                         raise ValueError("O modelo não retornou um poema. Tente novamente.")
                 except Exception as erro:
