@@ -9,6 +9,7 @@ Oferece:
 """
 
 import time
+from uuid import uuid4
 from html import escape
 import requests
 import streamlit as st
@@ -273,6 +274,40 @@ if selection_mode != "Modelos Qwen Oficiais":
         for mensagem in mensagens:
             with st.chat_message(mensagem["role"]):
                 st.markdown(mensagem.get("display", mensagem["content"]))
+                if mensagem["role"] == "assistant":
+                    identificador = mensagem.setdefault("id", uuid4().hex)
+                    avaliacao = mensagem.get("avaliacao", {})
+                    with st.expander("Avaliar este poema"):
+                        st.caption("1 = muito insatisfatório · 5 = muito satisfatório. "
+                                   "As notas ficam nesta sessão e são apagadas ao limpar a conversa.")
+                        criterios = {
+                            "criatividade": ("Criatividade", "Originalidade das ideias e imagens do poema."),
+                            "coerencia": ("Coerência", "Clareza e conexão entre as ideias do poema."),
+                            "adequacao_estilo": ("Adequação ao estilo solicitado", "Respeito à estrutura, às rimas e ao estilo pedidos."),
+                        }
+                        with st.form(f"avaliacao_{identificador}"):
+                            notas = {}
+                            for coluna, (criterio, (rotulo, ajuda)) in zip(st.columns(3), criterios.items()):
+                                nota_salva = avaliacao.get(criterio)
+                                notas[criterio] = coluna.selectbox(
+                                    rotulo, options=[1, 2, 3, 4, 5],
+                                    index=nota_salva - 1 if nota_salva is not None else None,
+                                    placeholder="Selecione uma nota", help=ajuda,
+                                    key=f"nota_{identificador}_{criterio}",
+                                )
+                            salvar = st.form_submit_button("Salvar avaliação")
+                        if salvar:
+                            if any(nota is None for nota in notas.values()):
+                                st.warning("Selecione uma nota para os três critérios.")
+                            else:
+                                mensagem["avaliacao"] = notas
+                                avaliacao = notas
+                                st.success("Avaliação salva!")
+                        if avaliacao:
+                            st.caption("Notas salvas: " + " · ".join(
+                                f"{criterios[criterio][0]}: {nota}/5"
+                                for criterio, nota in avaliacao.items()
+                            ))
 
         melhoria = None
         if mensagens and mensagens[-1]["role"] == "assistant":
